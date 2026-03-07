@@ -170,26 +170,26 @@ _RENDER_PRESETS = {
     },
     # ── FAST ────────────────────────────────────────────────────────────────
     "FAST": {
-        "res_pct":                       70,      # Renders ~50% fewer pixels for massive speedup
-        "cycles_samples":                32,      # Halved again (AI Denoise handles the rest)
-        "cycles_adaptive_threshold":     0.05,
+        "res_pct":                       50,      # Renders 1/4 the pixels of full 1080p
+        "cycles_samples":                16,      # Absolute minimum for AI Denoiser
+        "cycles_adaptive_threshold":     0.1,     # Stop early on clean areas
         "cycles_use_adaptive_sampling":  True,
         "cycles_use_denoising":          True,
         "cycles_use_light_tree":         True,
         "cycles_use_fast_gi":            True,
         "cycles_sample_clamp_direct":    0.0,
-        "cycles_sample_clamp_indirect":  10.0,
-        "cycles_max_bounces":            3,       # Extreme bounce limit
-        "cycles_diffuse_bounces":        1,       # Only 1 diffuse/glossy bounce
-        "cycles_glossy_bounces":         1,
+        "cycles_sample_clamp_indirect":  1.0,     # Extreme clamping, zero firefly calculation
+        "cycles_max_bounces":            2,       # Bare minimum light transport
+        "cycles_diffuse_bounces":        0,       # Fast GI AO completely fakes diffuse
+        "cycles_glossy_bounces":         0,       # Only direct reflections, no bounced reflections
         "cycles_transmission_bounces":   2,
         "cycles_transparent_max_bounces":2,
         "cycles_caustics_reflective":    False,
         "cycles_caustics_refractive":    False,
-        "cycles_volume_step_rate":       1.0,
+        "cycles_volume_step_rate":       2.0,     # Very low quality volumes
         "use_simplify":                  True,
-        "simplify_subdivision":          1,       # Down from 2, strictly preserves UVs but kills dense geo
-        "simplify_child_particles":      0.1,
+        "simplify_subdivision":          1,       # Keep UVs, discard all dense geo
+        "simplify_child_particles":      0.0,     # No child particles rendered
         "eevee_taa_render_samples":      16,
         "eevee_shadow_cube_size":        "512",
         "eevee_shadow_cascade_size":     "512",
