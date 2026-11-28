@@ -2,8 +2,8 @@
 One-Click Studio — Blender Render Optimization Addon
 =====================================================
 Author  : Revant
-Version : 1.5.0
-Blender : 4.0+
+Version : 1.5.1
+Blender : 4.0+ (tested on 4.2 LTS and 5.3)
 
 KEY PROBLEM THIS SOLVES:
   If you wait hours for small review renders on a 4-core / 8 GB RAM machine,
@@ -18,6 +18,15 @@ Features:
   4. Studio Lighting   — Key + Fill + Rim soft-box rig
   5. Scene Cleanup     — orphan data purge
 
+v1.5.1 fixes:
+  - FIX: "Restore Final Settings" now restores every setting Draft changed
+    (bounces, noise threshold, Fast GI, clamping, persistent data, device ...);
+    before, final renders silently kept 2 bounces and a 10x noisier threshold
+  - FIX: Draft Preview pressed twice no longer overwrites the saved final settings
+  - FIX: GPU detection checks each backend on its own and ignores stale entries
+  - FIX: RAM is detected on macOS (was always reported as 4 GB)
+  - FIX: the panel no longer rescans GPUs on every redraw
+
 v1.5.0 additions:
   - FIX: Draft preview no longer destroys UV maps/displacement (subdiv floor is 1)
   - FIX: Addon no longer permanently overwrites your custom Color Management
@@ -27,7 +36,7 @@ v1.5.0 additions:
 bl_info = {
     "name":        "One-Click Studio",
     "author":      "Revant",
-    "version":     (1, 5, 0),
+    "version":     (1, 5, 1),
     "blender":     (4, 0, 0),
     "location":    "View3D > Sidebar > Studio",
     "description": "Draft preview + auto-tuned rendering + studio lighting",
@@ -73,30 +82,52 @@ def _get_ram_gb() -> tuple:
             ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(s))
             total_gb = s.ullTotalPhys / (1024 ** 3)
             avail_gb = s.ullAvailPhys / (1024 ** 3)
-        elif platform.system() in ("Linux", "Darwin"):
+        elif platform.system() == "Linux":
             with open("/proc/meminfo") as f:
                 d = {k: int(v.split()[0]) for k, v in
                      (l.split(":", 1) for l in f if ":" in l)}
             total_gb = d.get("MemTotal",     4 * 1048576) / 1048576
             avail_gb = d.get("MemAvailable", 2 * 1048576) / 1048576
+        else:  # macOS and other POSIX systems have no /proc/meminfo
+            total_gb = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / (1024 ** 3)
+            avail_gb = total_gb  # free memory is not exposed portably; show total
     except Exception:
         pass
     return round(total_gb, 1), round(avail_gb, 1)
 
 
-def _has_gpu() -> bool:
+_GPU_BACKENDS = ("OPTIX", "CUDA", "HIP", "METAL", "ONEAPI")
+_gpu_cache = None   # (backend or None), filled on first use; scanning is slow
+
+
+def _find_gpu_backend(refresh: bool = False):
+    """
+    Return the first Cycles backend that has a usable GPU, or None.
+    Each backend is queried on its own: cp.devices also keeps entries for
+    backends and GPUs that are no longer present, so it can't be trusted alone.
+    Scanning drivers is slow, so the answer is cached until refresh=True.
+    """
+    global _gpu_cache
+    if _gpu_cache is not None and not refresh:
+        return _gpu_cache[0]
+    backend = None
     try:
         cp = bpy.context.preferences.addons["cycles"].preferences
-        for dt in ("OPTIX", "CUDA", "HIP", "METAL", "ONEAPI"):
+        for dt in _GPU_BACKENDS:
             try:
-                cp.get_devices_for_type(dt)
-                if any(d.type != "CPU" for d in cp.devices):
-                    return True
+                if any(d.type == dt for d in cp.get_devices_for_type(dt)):
+                    backend = dt
+                    break
             except Exception:
                 pass
     except (KeyError, AttributeError):
         pass
-    return False
+    _gpu_cache = (backend,)
+    return backend
+
+
+def _has_gpu(refresh: bool = False) -> bool:
+    return _find_gpu_backend(refresh) is not None
 
 
 def _classify_machine(cores, ram, gpu) -> str:
@@ -299,21 +330,19 @@ def _set_agx_if_default(scene) -> None:
 
 
 def _enable_gpu_in_prefs() -> bool:
+    """Select the detected GPU backend and enable its GPUs (CPU left as the user set it)."""
+    dt = _find_gpu_backend()
+    if dt is None:
+        return False
     try:
         cp = bpy.context.preferences.addons["cycles"].preferences
-        for dt in ("OPTIX", "CUDA", "HIP", "METAL", "ONEAPI"):
-            try:
-                cp.get_devices_for_type(dt)
-                gpus = [d for d in cp.devices if d.type != "CPU"]
-                if gpus:
-                    cp.compute_device_type = dt
-                    for d in cp.devices: d.use = True
-                    return True
-            except Exception:
-                pass
-    except (KeyError, AttributeError):
-        pass
-    return False
+        cp.compute_device_type = dt
+        for d in cp.get_devices_for_type(dt):
+            if d.type == dt:
+                d.use = True
+        return True
+    except (KeyError, AttributeError, TypeError):
+        return False
 
 
 def _purge_orphans() -> None:
@@ -354,21 +383,46 @@ def _is_draft_active() -> bool:
     return _DRAFT_KEY in bpy.context.scene
 
 
+# Every scene setting the presets or system tuning can change, so that
+# "Restore Final Settings" puts all of them back, not just a few.
+_SNAPSHOT_ATTRS = {
+    "render": (
+        "engine", "resolution_percentage", "use_simplify", "simplify_subdivision",
+        "simplify_child_particles", "use_lock_interface", "use_persistent_data",
+        "threads_mode", "threads", "tile_x", "tile_y",
+    ),
+    "cycles": (
+        "samples", "adaptive_threshold", "use_adaptive_sampling", "use_denoising",
+        "denoiser", "max_bounces", "diffuse_bounces", "glossy_bounces",
+        "transmission_bounces", "transparent_max_bounces", "sample_clamp_direct",
+        "sample_clamp_indirect", "use_light_tree", "use_fast_gi",
+        "caustics_reflective", "caustics_refractive", "volume_step_rate",
+        "use_preview_denoising", "device",
+    ),
+    "eevee": (
+        "taa_render_samples", "use_gtao", "gtao_distance", "use_motion_blur",
+        "use_bloom", "use_ssr", "use_ssr_refraction", "use_volumetric_lights",
+        "shadow_cube_size", "shadow_cascade_size",
+    ),
+    "view_settings": ("view_transform", "look"),
+}
+
+
 def _snapshot_final_settings(scene) -> None:
     """Store current settings so we can restore them after draft preview."""
     import json
-    snap = {
-        "engine":         scene.render.engine,
-        "res_pct":        scene.render.resolution_percentage,
-        "samples":        getattr(scene.cycles, "samples", 128),
-        "use_simplify":   scene.render.use_simplify,
-        "simplify_subiv": getattr(scene.render, "simplify_subdivision", 6),
-        "threads_mode":   scene.render.threads_mode,
-        "threads":        scene.render.threads,
-        # Save color management so Draft doesn't permanently change it
-        "view_transform": scene.view_settings.view_transform,
-        "look":           scene.view_settings.look,
-    }
+    snap = {}
+    for group, attrs in _SNAPSHOT_ATTRS.items():
+        owner = getattr(scene, group, None)
+        if owner is None:
+            continue
+        values = {}
+        for attr in attrs:
+            if hasattr(owner, attr):
+                value = getattr(owner, attr)
+                if isinstance(value, (bool, int, float, str)):
+                    values[attr] = value
+        snap[group] = values
     scene[_DRAFT_KEY] = json.dumps(snap)
 
 
@@ -382,22 +436,16 @@ def _restore_final_settings(scene) -> None:
         snap = json.loads(raw)
     except Exception:
         return
-    scene.render.engine                = snap.get("engine", scene.render.engine)
-    scene.render.resolution_percentage = snap.get("res_pct", 100)
-    scene.render.use_simplify          = snap.get("use_simplify", False)
-    if hasattr(scene.render, "simplify_subdivision"):
-        scene.render.simplify_subdivision = snap.get("simplify_subiv", 6)
-    scene.render.threads_mode          = snap.get("threads_mode", "AUTO")
-    scene.render.threads               = snap.get("threads", 4)
-    # Restore exact color management the user had before draft
-    try:
-        scene.view_settings.view_transform = snap.get("view_transform", scene.view_settings.view_transform)
-        scene.view_settings.look           = snap.get("look", scene.view_settings.look)
-    except TypeError:
-        pass
-    if scene.render.engine == "CYCLES":
-        try: scene.cycles.samples = snap.get("samples", 128)
-        except Exception: pass
+    # Engine first: some settings only accept values valid for the active engine.
+    for group in ("render", "cycles", "eevee", "view_settings"):
+        owner = getattr(scene, group, None)
+        if owner is None:
+            continue
+        for attr, value in snap.get(group, {}).items():
+            try:
+                setattr(owner, attr, value)
+            except (AttributeError, TypeError, ValueError):
+                pass   # property renamed/removed in this Blender version
     del scene[_DRAFT_KEY]
 
 
@@ -524,8 +572,10 @@ class OCS_OT_DraftPreview(Operator):
 
     def execute(self, context):
         scene = context.scene
-        # Save current settings before touching anything
-        _snapshot_final_settings(scene)
+        # Save current settings before touching anything, but only once:
+        # a second press must not replace the final settings with draft ones.
+        if not _is_draft_active():
+            _snapshot_final_settings(scene)
         # Apply draft preset
         cfg = _RENDER_PRESETS["DRAFT"]
         _apply_preset_settings(scene, cfg)
@@ -573,7 +623,7 @@ class OCS_OT_AutoOptimize(Operator):
         scene                    = context.scene
         cores                    = _get_cpu_cores()
         total_ram, avail_ram     = _get_ram_gb()
-        gpu                      = _has_gpu()
+        gpu                      = _has_gpu(refresh=True)
         preset_key               = _classify_machine(cores, total_ram, gpu)
         cfg                      = _RENDER_PRESETS[preset_key]
 
